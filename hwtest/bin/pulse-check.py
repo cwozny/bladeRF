@@ -7,6 +7,10 @@
   pulse-check.py oc-tx  [--oc-rate RATE] [--oc-format sc8|sc8meta] [--out ...]
       bladeRF TXn pulses, overclocked: 122.88 Msps (or RATE), 8-bit (sc8meta:
       with metadata, one burst started "now") -> B200mini RX
+  pulse-check.py oc-band [--out results.jsonl]
+      B200mini TX tone -> bladeRF RXn, overclocked (122.88 Msps, 8-bit), RX
+      analog bandwidth 56 MHz: the tone must show outside the analog band
+      and inside the band of the sample rate
   pulse-check.py tx-fmt --format FMT --layout x1|x2 --rate RATE [--out ...]
       bladeRF transmits a tone in sample format FMT at RATE (on TXn, and for
       x2 also on the other channel, into its load) -> B200mini RX: the tone
@@ -31,6 +35,19 @@ capture length, the carrier is within 10 ppm and the pulses are >= 15 dB
 above the gaps. The overclocked receive also records how the 8-bit samples
 look with nothing transmitted (spread, share at full scale). The overclocked receive also proves the sample rate: at
 any other rate the PW and PRI in samples would be off.
+
+Band cases (oc-band): the bladeRF sets the RX analog bandwidth to 56 MHz
+after the overclocked sample rate, as radar_recorder does. The analog filter
+then passes about +-28 MHz, but the samples cover +-61.44 MHz. The B200mini
+sends a tone at BAND_FC + 3 MHz (the reference, inside the analog band), then
+at +-35 to +-60 MHz (outside the analog band). A band case passes if the
+tone is within 10 ppm of its frequency, at least BAND_MIN_SNR_DB above the
+noise in the same FFT bins, at least -BAND_MAX_IMAGE_DBC dB above its mirror
+frequency (I and Q not swapped), no more than BAND_MAX_FULL_SCALE_PCT % of
+the samples are at full scale, and, outside the analog band, the tone is no
+more than the limit in BAND_CASES below the reference. With a 20 MHz
+bandwidth the tones outside the analog band were 19 to 23 dB below these
+limits, and libbladeRF's default of 18 MHz is narrower still.
 
 The bladeRF side runs lib/hwtest-stream.c (rxcap/tx), which buffers in
 memory; samples are raw interleaved I/Q (SC8: int8, SC16: int16).
@@ -67,6 +84,29 @@ OC_B200_TX_GAIN = 60    # dB (cap 65): strong pulses for 8-bit samples
 TX_GAIN = 30            # dB overall (capped at 60 by lib/tx-cap.c)
 TRIES = 3
 SAVE_DIR = None         # --save: keep the first 50 ms of every capture (complex64 .npy)
+
+# Band cases (oc-band)
+BAND_FC = 3e9           # carrier
+BAND_F_B = 2e6          # the B200mini's tone is this far above its LO: its LO leak and
+                        # image stay off the measured frequencies
+BAND_RX_GAIN = 30       # dB (manual): the reference tone is about -9 dBFS at 3 GHz
+BAND_B200_TX_GAIN = 65  # dB (the cap): the tone at +-60 MHz stays far above the noise
+BAND_BW = 56e6          # RX analog bandwidth, set after the sample rate
+BAND_N = 1 << 20        # samples per capture (8.5 ms, FFT bins of 117 Hz)
+BAND_REF = 3e6          # reference tone offset, inside the analog band
+# (tone offset, lowest level relative to the reference in dB). On the xA5
+# (1R1T, 3 GHz, December 2026, both tuning modes) the tone was -5 to -6 dB at
+# +-35 MHz, -9 to -10 at +-40, -13 to -15 at +-45, -18 to -20 at +-50, -25 to
+# -27 at +-55 and -31 to -33 at +-60. With a 20 MHz bandwidth: -34 to -35,
+# -39 to -41, -45 to -46, -50 to -52, -55 to -58 and -62.
+BAND_CASES = [(sign * mhz * 1e6, limit)
+              for mhz, limit in ((35, -15), (40, -20), (45, -25), (50, -30), (55, -35), (60, -40))
+              for sign in (1, -1)]
+BAND_MIN_SNR_DB = 20
+BAND_MAX_IMAGE_DBC = -6  # the xA5's mirror: -14 to -21 dB at +-50 to +-60 MHz, -20 to
+                         # -77 dB nearer; I and Q swapped would put it 14 dB or more up
+BAND_MAX_FULL_SCALE_PCT = 0.1
+band_ref = {}           # the reference tone's level, once its case passed
 
 
 def save_capture(x, fs, what):
@@ -311,6 +351,93 @@ def oc_rx_case(u, pw, pri, rate=OC_RATE):
     return judge(m, pw, pri, len(x) / rate, FC)
 
 
+def measure_tone(x, fs, f_exp):
+    """The tone nearest f_exp (within 50 kHz): level (dBFS, 9 bins of a
+    Blackman-windowed FFT), frequency error, level over the noise in 9 bins
+    (the noise from 100 kHz to 1 MHz away), level at the mirror frequency, and
+    the share of samples at full scale."""
+    n = len(x)
+    w = np.blackman(n)
+    s = np.abs(np.fft.fftshift(np.fft.fft(x * w))) ** 2 / np.sum(w) ** 2
+    f = np.fft.fftshift(np.fft.fftfreq(n, 1 / fs))
+
+    def peak(fc, half):
+        idx = np.nonzero(np.abs(f - fc) <= half)[0]
+        k = idx[int(np.argmax(s[idx]))]
+        return k, 10 * np.log10(np.sum(s[k - 4:k + 5]) + 1e-30)
+
+    k, tone = peak(f_exp, 50e3)
+    ft = float(f[k])
+    _, image = peak(-ft, 20e3)
+    d = np.abs(f - ft)
+    noise_bin = np.median(s[(d > 100e3) & (d <= 1e6)]) / np.log(2)    # mean from the median
+    full = np.mean(np.maximum(np.abs(x.real), np.abs(x.imag)) >= 127 / 128)
+    return {"tone_dbfs": round(float(tone), 2), "freq_err_hz": round(ft - f_exp, 1),
+            "snr_db": round(float(tone - 10 * np.log10(9 * noise_bin + 1e-30)), 1),
+            "image_dbc": round(float(image - tone), 1), "full_scale_pct": float(100 * full)}
+
+
+def judge_band(m, off, min_rel_db):
+    """Pass/fail of one band case; the reference case sets band_ref."""
+    errors = []
+    if m["full_scale_pct"] > BAND_MAX_FULL_SCALE_PCT:
+        errors.append("%.2f %% of the samples at full scale" % m["full_scale_pct"])
+    if abs(m["freq_err_hz"]) > 10e-6 * BAND_FC:
+        errors.append("tone %.1f kHz from the expected" % (m["freq_err_hz"] / 1e3))
+    if m["snr_db"] < BAND_MIN_SNR_DB:
+        errors.append("tone only %.1f dB above the noise" % m["snr_db"])
+    if m["image_dbc"] > BAND_MAX_IMAGE_DBC:
+        errors.append("mirror frequency %+.1f dB from the tone (limit %d dB)"
+                      % (m["image_dbc"], BAND_MAX_IMAGE_DBC))
+    if off == BAND_REF:
+        if not errors:
+            band_ref["tone_dbfs"] = m["tone_dbfs"]
+    elif "tone_dbfs" not in band_ref:
+        errors.append("no reference tone")
+    else:
+        m["rel_db"] = round(m["tone_dbfs"] - band_ref["tone_dbfs"], 2)
+        m["min_rel_db"] = min_rel_db
+        if m["rel_db"] < min_rel_db:
+            errors.append("tone %.1f dB below the reference (limit %d dB)" % (-m["rel_db"], -min_rel_db))
+    m["pass"] = not errors
+    if errors:
+        m["errors"] = errors
+    return m
+
+
+def oc_band_case(u, off, min_rel_db):
+    """B200mini sends a tone at BAND_FC + off; the bladeRF captures it
+    overclocked, with the RX analog bandwidth BAND_BW."""
+    proto = rf.tone(int(B200_FS * 0.01), B200_FS, BAND_F_B, 0.5).astype(np.complex64)
+    stop = threading.Event()
+    txr = {}
+    t = threading.Thread(target=rf.b200_transmit,
+                         args=(u, proto, BAND_FC + off - BAND_F_B, B200_FS, BAND_B200_TX_GAIN,
+                               stop, txr))
+    t.start()
+    time.sleep(1.5)
+    try:
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as d:
+            path = os.path.join(d, "rx.bin")
+            out = run_stream(["rxcap", "-f", "sc8", "-c", str(BLADERF_CH), "-O",
+                              "-r", "%d" % OC_RATE, "-F", "%d" % BAND_FC, "-g", str(BAND_RX_GAIN),
+                              "-w", "%d" % BAND_BW, "-n", "%d" % BAND_N, "-o", path], 60)
+            x = load_iq(path, True)
+            save_capture(x, OC_RATE, "ocband-%+gMHz" % (off / 1e6))
+    finally:
+        stop.set()
+        t.join()
+    if "underflows" not in txr:
+        raise RuntimeError("B200mini transmit thread failed")
+    late = [s for s in txr["underflows"] if s > 1.0]
+    if late:
+        raise RuntimeError("B200mini TX underflowed %d times during the capture" % len(late))
+    m = measure_tone(x, OC_RATE, off)
+    m.update(case="oc_band", fs=OC_RATE, fc=BAND_FC, offset_hz=off,
+             bandwidth_line=[l for l in out.splitlines() if "bandwidth" in l][-1:])
+    return judge_band(m, off, min_rel_db)
+
+
 def oc_tx_case(u, pw, pri, rate=OC_RATE, fmt="sc8"):
     """The bladeRF transmits pulses overclocked; the B200mini measures them."""
     proto = pulse_train(rate, pw, pri, 0.5)
@@ -424,7 +551,7 @@ def tx_fmt(u, fmt, layout, rate):
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["oc-rx", "oc-tx", "tx-fmt"])
+    ap.add_argument("mode", choices=["oc-rx", "oc-tx", "oc-band", "tx-fmt"])
     ap.add_argument("--out", default="-")
     ap.add_argument("--format", default="sc16")
     ap.add_argument("--layout", default="x1")
@@ -446,6 +573,8 @@ def main():
     elif a.mode == "oc-tx":
         jobs = [(oc_tx_case, (pw, pri, a.oc_rate, a.oc_format))
                 for pw, pri in oc_tx_cases(a.oc_rate)]
+    elif a.mode == "oc-band":
+        jobs = [(oc_band_case, (off, limit)) for off, limit in [(BAND_REF, None)] + BAND_CASES]
     else:
         jobs = [(tx_fmt, (a.format, a.layout, a.rate))]
     fails = 0

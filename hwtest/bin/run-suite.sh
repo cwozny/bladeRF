@@ -30,7 +30,9 @@
 #          HWTEST_TX=1 for the last two)
 #   oc     the AD9361 overclocked (BLADERF_FEATURE_OVERSAMPLE, 122.88 Msps,
 #          8-bit): Nuand's test_oversample on both RX channels, the counter
-#          check, and pulses both ways against the B200mini (HWTEST_TX=1)
+#          check, pulses both ways against the B200mini, and a B200mini tone
+#          at +-35 to +-60 MHz, outside the 56 MHz analog bandwidth
+#          (HWTEST_TX=1)
 #   trigger  one bladeRF as trigger master (J51-1): the RX trigger holds the
 #          samples back until it fires
 #   fullsoak  the counter check at 61.44 Msps for FULLSOAK_RX_MIN minutes
@@ -446,6 +448,7 @@ for phase in "${phases[@]}"; do
             runtest "oc_rx_sc8meta-$m" 120 - "$T/hwtest-stream" rxcheck -f sc8meta -O -r 122.88M -t 20
             if tx_ok; then
                 runtest "oc_pulse_rx-$m" 900 - python3 "$HWTEST_DIR/bin/pulse-check.py" oc-rx --out "$out/oc-$m.jsonl"
+                runtest "oc_band_rx-$m" 900 - python3 "$HWTEST_DIR/bin/pulse-check.py" oc-band --out "$out/oc-$m.jsonl"
                 runtest "oc_pulse_tx-$m" 900 - python3 "$HWTEST_DIR/bin/pulse-check.py" oc-tx --out "$out/oc-$m.jsonl"
                 runtest "oc_pulse_tx_meta-$m" 900 - python3 "$HWTEST_DIR/bin/pulse-check.py" oc-tx \
                     --oc-format sc8meta --out "$out/oc-$m.jsonl"
